@@ -1,0 +1,7 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Training outputs
+optimized_function_dipole_torch/
