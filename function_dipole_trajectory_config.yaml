@@ -1,0 +1,65 @@
+seed: 7
+device_preference: cuda
+output_dir: optimized_function_dipole_torch
+
+grid:
+  plane_half_size_m: 0.005
+  optimize_size: 72
+  render_size: 180
+
+target:
+  expression: amplitude_m * tan(phase_scale_pi * pi * x / plane_half_size_m)
+  valid_expression: abs(cos(phase_scale_pi * pi * x / plane_half_size_m)) >= asymptote_cos_epsilon
+  x_min_m: -0.005
+  x_max_m: 0.005
+  y_min_m: -0.0046
+  y_max_m: 0.0046
+  blur_sigma_m: 0.00024
+  intensity_gain: 1.0
+  init_sample_count: 1400
+  plot_sample_count: 2200
+  parameters:
+    amplitude_m: 0.00095
+    phase_scale_pi: 1.35
+    asymptote_cos_epsilon: 0.18
+  projection:
+    batch_size: 4096
+    newton_steps: 8
+    interval_scan_count: 4097
+    global_seed_count: 9
+    local_initial_offsets_m:
+      - -0.004
+      - -0.002
+      - 0.0
+      - 0.002
+      - 0.004
+
+model:
+  trajectory_point_count: 64
+  init_height_m: 0.0018
+  min_height_m: 0.0010
+  max_height_m: 0.0032
+  init_moment_strength: 2.4e-8
+  max_moment_strength: 8.0e-8
+  max_static_friction_torque: 0.08
+  torque_temperature: 0.02
+  activation_rate: 0.90
+  brightness_gamma: 0.92
+  recency_scale: 0.0
+  point_chunk_size: 2048
+
+optimizer:
+  steps: 2000
+  learning_rate: 0.01
+  max_grad_norm: 1.0
+  print_every: 50
+  early_stop_patience: 120
+  min_delta: 0.00001
+
+loss_weights:
+  full_image_mse: 1.0
+  smoothness: 0.004
+  curvature: 0.002
+  moment_l2: 2500000000000.0
+  moment_smoothness: 600000000000.0
+  z_l2: 0.0007
