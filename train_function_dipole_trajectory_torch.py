@@ -363,16 +363,33 @@ def dipole_field_tensor(points, centers, moments):
     return 3.0 * relative * mdotr[:, :, None] * inv_r5[:, :, None] - moments[None, :, :] * inv_r3[:, :, None]
 
 
-class MagneticDipoleTrajectoryField(torch.nn.Module):
+def safe_normalize(vectors):
+    return vectors / torch.linalg.norm(vectors, dim=-1, keepdim=True).clamp_min(EPS)
+
+
+def rotate_vectors(vectors, axes, angles):
+    axis_norm = torch.linalg.norm(axes, dim=-1, keepdim=True)
+    axis_unit = axes / axis_norm.clamp_min(EPS)
+    cos_angle = torch.cos(angles)[:, None]
+    sin_angle = torch.sin(angles)[:, None]
+    rotated = (
+        vectors * cos_angle
+        + torch.cross(axis_unit, vectors, dim=-1) * sin_angle
+        + axis_unit * (axis_unit * vectors).sum(dim=-1, keepdim=True) * (1.0 - cos_angle)
+    )
+    return torch.where(axis_norm > 1.0e-6, rotated, vectors)
+
+
+class SequentialOmniMagnetTrajectoryField(torch.nn.Module):
     def __init__(self, config, target_samples, device):
         super().__init__()
         model_cfg = config["model"]
         grid_cfg = config["grid"]
         target_xy = target_samples["xy"]
         tangent_xy = target_samples["tangent_xy"]
-        kernel_count = model_cfg["trajectory_point_count"]
+        waypoint_count = model_cfg["trajectory_point_count"]
 
-        sample_indices = torch.linspace(0, target_xy.shape[0] - 1, kernel_count, device=device).round().long()
+        sample_indices = torch.linspace(0, target_xy.shape[0] - 1, waypoint_count, device=device).round().long()
         init_xy = target_xy[sample_indices]
         init_tangent_xy = tangent_xy[sample_indices]
 
@@ -387,16 +404,17 @@ class MagneticDipoleTrajectoryField(torch.nn.Module):
         )
 
         self.raw_xy = torch.nn.Parameter(init_xy_raw)
-        self.raw_z = torch.nn.Parameter(torch.full((kernel_count,), inverse_sigmoid(z_ratio), device=device))
+        self.raw_z = torch.nn.Parameter(torch.full((waypoint_count,), inverse_sigmoid(z_ratio), device=device))
 
         init_strength = model_cfg["init_moment_strength"]
-        init_moment = torch.zeros((kernel_count, 3), dtype=torch.float32, device=device)
+        init_moment = torch.zeros((waypoint_count, 3), dtype=torch.float32, device=device)
         init_moment[:, :2] = init_strength * init_tangent_xy
         init_moment[:, 2] = -0.20 * init_strength
         self.max_moment_strength = model_cfg["max_moment_strength"]
         self.raw_moment = torch.nn.Parameter(torch.atanh(torch.clamp(init_moment / self.max_moment_strength, -0.999, 0.999)))
 
-        self.register_buffer("kernel_index", torch.arange(kernel_count, dtype=torch.long, device=device), persistent=False)
+        self.register_buffer("waypoint_index", torch.arange(waypoint_count, dtype=torch.long, device=device), persistent=False)
+        self.register_buffer("initial_orientation", torch.tensor((0.0, 0.0, 1.0), dtype=torch.float32, device=device), persistent=False)
 
         self.plane_half_size_m = grid_cfg["plane_half_size_m"]
         self.min_height_m = model_cfg["min_height_m"]
@@ -406,6 +424,7 @@ class MagneticDipoleTrajectoryField(torch.nn.Module):
         self.activation_rate = model_cfg["activation_rate"]
         self.brightness_gamma = model_cfg["brightness_gamma"]
         self.recency_scale = float(model_cfg.get("recency_scale", 0.0))
+        self.relaxation_keep = math.exp(-max(self.recency_scale, 0.0))
         self.point_chunk_size = int(model_cfg.get("point_chunk_size", 2048))
 
     def centers(self):
@@ -417,114 +436,147 @@ class MagneticDipoleTrajectoryField(torch.nn.Module):
     def moment_vec(self):
         return self.max_moment_strength * torch.tanh(self.raw_moment)
 
+    def _simulate_chunk(self, points, centers, moments, collect_step_stats=False):
+        point_count = points.shape[0]
+        waypoint_count = centers.shape[0]
+        orientation = self.initial_orientation[None, :].expand(point_count, -1).clone()
+        write_exposure = points.new_zeros(point_count)
+        peak_bxy = points.new_zeros(point_count)
+
+        step_stats = None
+        if collect_step_stats:
+            stats_dtype = torch.float64
+            step_stats = {
+                "bxy_sum": torch.zeros(waypoint_count, dtype=stats_dtype, device=points.device),
+                "max_bxy": torch.zeros(waypoint_count, dtype=stats_dtype, device=points.device),
+                "gate_sum": torch.zeros(waypoint_count, dtype=stats_dtype, device=points.device),
+                "rotation_sum": torch.zeros(waypoint_count, dtype=stats_dtype, device=points.device),
+                "brightness_gain_sum": torch.zeros(waypoint_count, dtype=stats_dtype, device=points.device),
+            }
+
+        for waypoint_id in range(waypoint_count):
+            field_step = dipole_field_tensor(points, centers[waypoint_id : waypoint_id + 1], moments[waypoint_id : waypoint_id + 1])[
+                :, 0, :
+            ]
+            bxy = torch.linalg.norm(field_step[:, :2], dim=-1).clamp_min(EPS)
+            bmag = torch.linalg.norm(field_step, dim=-1).clamp_min(EPS)
+            field_dir = field_step / bmag[:, None]
+            torque = torch.cross(orientation, field_dir, dim=-1)
+            sin_misalignment = torch.linalg.norm(torque, dim=-1).clamp(0.0, 1.0)
+            torque_gate = torch.sigmoid((bxy - self.max_static_friction_torque) / self.torque_temperature)
+            step_rotation = torch.clamp(self.activation_rate * torque_gate * sin_misalignment, 0.0, math.pi)
+
+            if collect_step_stats:
+                prev_inplane = torch.linalg.norm(orientation[:, :2], dim=-1)
+
+            orientation = rotate_vectors(orientation, torque, step_rotation)
+            if self.relaxation_keep < 1.0:
+                orientation = safe_normalize(
+                    self.relaxation_keep * orientation + (1.0 - self.relaxation_keep) * self.initial_orientation[None, :]
+                )
+
+            write_exposure = write_exposure + torque_gate
+            peak_bxy = torch.maximum(peak_bxy, bxy)
+
+            if collect_step_stats:
+                current_inplane = torch.linalg.norm(orientation[:, :2], dim=-1)
+                step_stats["bxy_sum"][waypoint_id] = bxy.sum().to(torch.float64)
+                step_stats["max_bxy"][waypoint_id] = bxy.max().to(torch.float64)
+                step_stats["gate_sum"][waypoint_id] = torque_gate.sum().to(torch.float64)
+                step_stats["rotation_sum"][waypoint_id] = step_rotation.sum().to(torch.float64)
+                step_stats["brightness_gain_sum"][waypoint_id] = torch.clamp(current_inplane - prev_inplane, min=0.0).sum().to(torch.float64)
+
+        inplane_alignment = torch.linalg.norm(orientation[:, :2], dim=-1).clamp(0.0, 1.0)
+        activation = torch.clamp(1.0 - torch.exp(-write_exposure), 0.0, 1.0)
+        brightness = activation * inplane_alignment.pow(self.brightness_gamma)
+        result = {
+            "brightness": brightness,
+            "theta": torch.atan2(orientation[:, 1], orientation[:, 0]),
+            "activation": activation,
+            "nz": inplane_alignment,
+            "total_bxy": peak_bxy,
+        }
+        if step_stats is not None:
+            result["step_stats"] = step_stats
+        return result
+
     def forward(self, points):
         centers = self.centers()
         moments = self.moment_vec()
-        K = centers.shape[0]
         if points.shape[0] > self.point_chunk_size:
-            b_list, t_list, a_list, n_list = [], [], [], []
+            b_list, t_list, a_list, n_list, p_list = [], [], [], [], []
             for chunk in points.split(self.point_chunk_size):
-                r = self._forward_kernel(chunk, centers, moments, K)
+                r = self._simulate_chunk(chunk, centers, moments)
                 b_list.append(r["brightness"])
                 t_list.append(r["theta"])
                 a_list.append(r["activation"])
                 n_list.append(r["nz"])
+                p_list.append(r["total_bxy"])
             return {
                 "brightness": torch.cat(b_list),
                 "theta": torch.cat(t_list),
                 "activation": torch.cat(a_list),
                 "nz": torch.cat(n_list),
+                "total_bxy": torch.cat(p_list),
                 "centers": centers,
                 "moment_vec": moments,
-                "kernel_index": self.kernel_index,
+                "waypoint_index": self.waypoint_index,
             }
-        return self._forward_kernel(points, centers, moments, K)
-
-    def _forward_kernel(self, points, centers, moments, K):
-        field = dipole_field_tensor(points, centers, moments)
-        total_field = field.sum(dim=1)
-        total_bxy = torch.linalg.norm(total_field[:, :2], dim=-1).clamp_min(EPS)
-        total_bmag = torch.linalg.norm(total_field, dim=-1).clamp_min(EPS)
-        torque_gate = torch.sigmoid((total_bxy - self.max_static_friction_torque) / self.torque_temperature)
-
-        theta = torch.atan2(total_field[:, 1], total_field[:, 0])
-        bz_ratio = torch.clamp(total_field[:, 2] / total_bmag, -1.0, 1.0)
-        nz = torch.sqrt(torch.clamp(1.0 - bz_ratio.pow(2), min=1.0e-6))
-        activation = torch.clamp(self.activation_rate * torque_gate, 0.0, 1.0)
-
-        brightness = activation * torch.clamp(nz, 0.0, 1.0).pow(self.brightness_gamma)
-        return {
-            "brightness": brightness,
-            "theta": theta,
-            "activation": activation,
-            "nz": nz,
-            "total_bxy": total_bxy,
-            "centers": centers,
-            "moment_vec": moments,
-            "kernel_index": self.kernel_index,
-        }
+        result = self._simulate_chunk(points, centers, moments)
+        result["centers"] = centers
+        result["moment_vec"] = moments
+        result["waypoint_index"] = self.waypoint_index
+        return result
 
 
-def summarize_dipole_contributions(model, points):
+def summarize_waypoint_contributions(model, points):
     centers = model.centers().detach()
     moments = model.moment_vec().detach()
-    kernel_index = model.kernel_index.detach().cpu().tolist()
-    kernel_count = centers.shape[0]
+    waypoint_index = model.waypoint_index.detach().cpu().tolist()
+    waypoint_count = centers.shape[0]
 
-    mean_bxy_sum = torch.zeros(kernel_count, dtype=torch.float64)
-    max_bxy = torch.zeros(kernel_count, dtype=torch.float64)
-    mean_gate_sum = torch.zeros(kernel_count, dtype=torch.float64)
-    mean_abs_share_sum = torch.zeros(kernel_count, dtype=torch.float64)
-    mean_signed_support_sum = torch.zeros(kernel_count, dtype=torch.float64)
-    mean_abs_support_sum = torch.zeros(kernel_count, dtype=torch.float64)
+    mean_bxy_sum = torch.zeros(waypoint_count, dtype=torch.float64)
+    max_bxy = torch.zeros(waypoint_count, dtype=torch.float64)
+    mean_gate_sum = torch.zeros(waypoint_count, dtype=torch.float64)
+    mean_rotation_sum = torch.zeros(waypoint_count, dtype=torch.float64)
+    mean_brightness_gain_sum = torch.zeros(waypoint_count, dtype=torch.float64)
     total_point_count = 0
 
     for chunk in points.split(model.point_chunk_size):
-        field = dipole_field_tensor(chunk, centers, moments)
-        bxy = torch.linalg.norm(field[:, :, :2], dim=-1)
-        gate_individual = torch.sigmoid((bxy - model.max_static_friction_torque) / model.torque_temperature)
-
-        total_field = field.sum(dim=1)
-        total_bxy = torch.linalg.norm(total_field[:, :2], dim=-1).clamp_min(EPS)
-        total_xy_unit = total_field[:, :2] / total_bxy[:, None]
-        signed_support = (field[:, :, :2] * total_xy_unit[:, None, :]).sum(dim=-1) / total_bxy[:, None]
-        abs_share = bxy / bxy.sum(dim=1, keepdim=True).clamp_min(EPS)
-
-        mean_bxy_sum += bxy.sum(dim=0).detach().cpu().to(torch.float64)
-        max_bxy = torch.maximum(max_bxy, bxy.max(dim=0).values.detach().cpu().to(torch.float64))
-        mean_gate_sum += gate_individual.sum(dim=0).detach().cpu().to(torch.float64)
-        mean_abs_share_sum += abs_share.sum(dim=0).detach().cpu().to(torch.float64)
-        mean_signed_support_sum += signed_support.sum(dim=0).detach().cpu().to(torch.float64)
-        mean_abs_support_sum += signed_support.abs().sum(dim=0).detach().cpu().to(torch.float64)
+        step_stats = model._simulate_chunk(chunk, centers, moments, collect_step_stats=True)["step_stats"]
+        mean_bxy_sum += step_stats["bxy_sum"].detach().cpu().to(torch.float64)
+        max_bxy = torch.maximum(max_bxy, step_stats["max_bxy"].detach().cpu().to(torch.float64))
+        mean_gate_sum += step_stats["gate_sum"].detach().cpu().to(torch.float64)
+        mean_rotation_sum += step_stats["rotation_sum"].detach().cpu().to(torch.float64)
+        mean_brightness_gain_sum += step_stats["brightness_gain_sum"].detach().cpu().to(torch.float64)
         total_point_count += chunk.shape[0]
 
     centers_cpu = centers.cpu()
     moments_cpu = moments.cpu()
     stats = []
-    for index, kernel_id in enumerate(kernel_index):
+    for index, waypoint_id in enumerate(waypoint_index):
         moment_norm = float(torch.linalg.norm(moments_cpu[index]).item())
         stats.append(
             {
-                "index": kernel_id,
+                "index": waypoint_id,
                 "center_mm": [1000.0 * value for value in centers_cpu[index].tolist()],
                 "moment": moments_cpu[index].tolist(),
                 "moment_norm": moment_norm,
                 "mean_bxy": float(mean_bxy_sum[index].item() / total_point_count),
                 "max_bxy": float(max_bxy[index].item()),
                 "mean_gate_individual": float(mean_gate_sum[index].item() / total_point_count),
-                "mean_abs_share": float(mean_abs_share_sum[index].item() / total_point_count),
-                "mean_signed_support": float(mean_signed_support_sum[index].item() / total_point_count),
-                "mean_abs_support": float(mean_abs_support_sum[index].item() / total_point_count),
+                "mean_step_rotation": float(mean_rotation_sum[index].item() / total_point_count),
+                "mean_brightness_gain": float(mean_brightness_gain_sum[index].item() / total_point_count),
             }
         )
-    stats.sort(key=lambda item: item["mean_abs_support"], reverse=True)
+    stats.sort(key=lambda item: item["mean_brightness_gain"], reverse=True)
     return stats
 
 
-def write_dipole_contribution_report(output_dir, stats):
+def write_waypoint_contribution_report(output_dir, stats):
     header = (
         "index,center_x_mm,center_y_mm,center_z_mm,moment_x,moment_y,moment_z,moment_norm,"
-        "mean_bxy,max_bxy,mean_gate_individual,mean_abs_share,mean_signed_support,mean_abs_support"
+        "mean_bxy,max_bxy,mean_gate_individual,mean_step_rotation,mean_brightness_gain"
     )
     rows = [header]
     for item in stats:
@@ -542,30 +594,29 @@ def write_dipole_contribution_report(output_dir, stats):
                     f"{item['mean_bxy']:.6e}",
                     f"{item['max_bxy']:.6e}",
                     f"{item['mean_gate_individual']:.6e}",
-                    f"{item['mean_abs_share']:.6e}",
-                    f"{item['mean_signed_support']:.6e}",
-                    f"{item['mean_abs_support']:.6e}",
+                    f"{item['mean_step_rotation']:.6e}",
+                    f"{item['mean_brightness_gain']:.6e}",
                 ]
             )
         )
-    (output_dir / "dipole_contribution_stats.csv").write_text("\n".join(rows), encoding="utf-8")
+    (output_dir / "waypoint_contribution_stats.csv").write_text("\n".join(rows), encoding="utf-8")
 
     top_items = stats[:10]
     bottom_items = list(reversed(stats[-10:]))
     lines = [
-        "top_10_by_mean_abs_support:",
+        "top_10_by_mean_brightness_gain:",
     ]
     lines.extend(
-        f"index={item['index']:03d}, mean_abs_support={item['mean_abs_support']:.6e}, mean_signed_support={item['mean_signed_support']:.6e}, mean_gate_individual={item['mean_gate_individual']:.6e}"
+        f"index={item['index']:03d}, mean_brightness_gain={item['mean_brightness_gain']:.6e}, mean_step_rotation={item['mean_step_rotation']:.6e}, mean_gate_individual={item['mean_gate_individual']:.6e}"
         for item in top_items
     )
     lines.append("")
-    lines.append("bottom_10_by_mean_abs_support:")
+    lines.append("bottom_10_by_mean_brightness_gain:")
     lines.extend(
-        f"index={item['index']:03d}, mean_abs_support={item['mean_abs_support']:.6e}, mean_signed_support={item['mean_signed_support']:.6e}, mean_gate_individual={item['mean_gate_individual']:.6e}"
+        f"index={item['index']:03d}, mean_brightness_gain={item['mean_brightness_gain']:.6e}, mean_step_rotation={item['mean_step_rotation']:.6e}, mean_gate_individual={item['mean_gate_individual']:.6e}"
         for item in bottom_items
     )
-    (output_dir / "dipole_contribution_summary.txt").write_text("\n".join(lines), encoding="utf-8")
+    (output_dir / "waypoint_contribution_summary.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
 def full_image_mse(predicted, target):
@@ -704,14 +755,14 @@ def convergence_svg(history):
 '''
 
 
-def write_index(output_dir, best_loss, history, centers, moments, kernel_index, device_name, target):
+def write_index(output_dir, best_loss, history, centers, moments, waypoint_index, device_name, target):
     lines = []
-    for index, kernel_id in enumerate(kernel_index.tolist()):
+    for index, path_id in enumerate(waypoint_index.tolist()):
         center = centers[index].tolist()
         moment = moments[index].tolist()
         lines.append(
             "<li>"
-            f"index={kernel_id:02d}, center=({1000.0 * center[0]:+.2f}, {1000.0 * center[1]:+.2f}, {1000.0 * center[2]:.2f}) mm, "
+            f"waypoint={path_id:02d}, center=({1000.0 * center[0]:+.2f}, {1000.0 * center[1]:+.2f}, {1000.0 * center[2]:.2f}) mm, "
             f"moment=({moment[0]:+.3e}, {moment[1]:+.3e}, {moment[2]:+.3e})"
             "</li>"
         )
@@ -749,19 +800,19 @@ def write_index(output_dir, best_loss, history, centers, moments, kernel_index, 
 </head>
 <body>
   <h1>Function Dipole Trajectory Trainer</h1>
-  <p>目标由解析函数直接定义，不再读取 SVG 输入。高斯目标亮度面来自平面点到曲线 <code>y = f(x)</code> 的最近距离，再通过全图 MSE 训练一条有序的磁偶极子轨迹。每个核只有 6 个自由度：三维位置 <code>(x, y, z)</code> 和三维偶极矩 <code>(m_x, m_y, m_z)</code>，另有成员变量 <code>index</code> 记录轨迹顺序。训练时优先请求 CUDA，但本次实际运行设备是 <code>{device_name}</code>。</p>
+    <p>目标由解析函数直接定义，不再读取 SVG 输入。高斯目标亮度面来自平面点到曲线 <code>y = f(x)</code> 的最近距离，再通过全图 MSE 优化一条单 OmniMagnet 的顺序写入路径。每个路径点只有 6 个自由度：三维位置 <code>(x, y, z)</code> 和三维偶极矩 <code>(m_x, m_y, m_z)</code>。求解时对整张平面的猫眼颗粒并行计算，但沿路径点依次施加磁场、阈值门控力矩并更新取向状态。训练时优先请求 CUDA，但本次实际运行设备是 <code>{device_name}</code>。</p>
   <p>Function expression: <code>{target.expression_text}</code>. Best full-image MSE: {best_loss:.6f}. Logged points: {len(history)}.</p>
   <div class="grid">
     <article class="card"><img src="input_function_plot.svg" alt="input function plot" /><p>解析输入函数在 1 cm x 1 cm 平面中的可见分支 plot。</p></article>
     <article class="card"><img src="target_ridge.svg" alt="target ridge" /><p>由解析函数距离场生成的高斯目标亮度面。</p></article>
-    <article class="card"><img src="fitted_ridge.svg" alt="fitted ridge" /><p>磁偶极子轨迹训练后的拟合结果。橙点是轨迹点位置。</p></article>
+        <article class="card"><img src="fitted_ridge.svg" alt="fitted ridge" /><p>单 OmniMagnet 顺序写入后的拟合结果。橙点是龙门路径驻留点位置。</p></article>
     <article class="card"><img src="residual_map.svg" alt="residual map" /><p>全图绝对残差图。这里每个像素都参与损失，而不是只看亮区域。</p></article>
         <article class="card"><img src="convergence.svg" alt="convergence" /><p>梯度下降收敛曲线。</p></article>
   </div>
-    <p>每个 dipole 对总场的统计已输出到 <code>dipole_contribution_stats.csv</code> 和 <code>dipole_contribution_summary.txt</code>，可直接检查哪些核对总场贡献极低。</p>
+        <p>每个路径点的写入统计已输出到 <code>waypoint_contribution_stats.csv</code> 和 <code>waypoint_contribution_summary.txt</code>，可直接检查哪些驻留点几乎没有带来有效旋转或亮度增益。</p>
   <h2>Function Parameters</h2>
   <ul>{parameter_lines}</ul>
-  <h2>Optimized Dipole Kernels</h2>
+    <h2>Optimized Write Waypoints</h2>
   <ol>{''.join(lines)}</ol>
 </body>
 </html>
@@ -781,7 +832,7 @@ def write_function_description(output_dir, target):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train a magnetic dipole trajectory from an analytic function target.")
+    parser = argparse.ArgumentParser(description="Train a sequential OmniMagnet write trajectory from an analytic function target.")
     parser.add_argument("--config", default="function_dipole_trajectory_config.yaml", help="Path to YAML config file.")
     return parser.parse_args()
 
@@ -816,8 +867,9 @@ def main():
         config["target"]["intensity_gain"],
     )
 
-    model = MagneticDipoleTrajectoryField(config, target_samples, device)
+    model = SequentialOmniMagnetTrajectoryField(config, target_samples, device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["optimizer"]["learning_rate"])
+    # optimizer = torch.optim.SGD(model.parameters(), lr=config["optimizer"]["learning_rate"])
 
     history = []
     best_loss = float("inf")
@@ -876,9 +928,9 @@ def main():
         brightness = fitted["brightness"].detach().cpu()
         centers = fitted["centers"].detach().cpu()
         moments = fitted["moment_vec"].detach().cpu()
-        kernel_index = fitted["kernel_index"].detach().cpu()
+        waypoint_index = fitted["waypoint_index"].detach().cpu()
         residual = (target_render.detach().cpu() - brightness).abs()
-        contribution_stats = summarize_dipole_contributions(model, render_grid["points"])
+        contribution_stats = summarize_waypoint_contributions(model, render_grid["points"])
 
     polyline = [
         polyline_pixels(poly.detach().cpu(), config["grid"]["plane_half_size_m"], config["grid"]["render_size"])
@@ -908,8 +960,8 @@ def main():
     )
     (output_dir / "fitted_ridge.svg").write_text(
         svg_raster(
-            title="Dipole trajectory fit",
-            description="Training result with magnetic dipole kernels and full-image loss.",
+            title="Sequential OmniMagnet fit",
+            description="Training result with sequential write waypoints and full-image loss.",
             grid=render_grid_cpu,
             brightness=brightness,
             polyline=polyline,
@@ -928,21 +980,21 @@ def main():
         encoding="utf-8",
     )
     (output_dir / "convergence.svg").write_text(convergence_svg(history), encoding="utf-8")
-    (output_dir / "optimized_dipoles.txt").write_text(
+    (output_dir / "optimized_waypoints.txt").write_text(
         "\n".join(
-            f"index={int(kernel_id):02d}, center=({1000.0 * center[0]:+.3f}, {1000.0 * center[1]:+.3f}, {1000.0 * center[2]:.3f}) mm, "
+            f"waypoint={int(path_id):02d}, center=({1000.0 * center[0]:+.3f}, {1000.0 * center[1]:+.3f}, {1000.0 * center[2]:.3f}) mm, "
             f"moment=({moment[0]:+.4e}, {moment[1]:+.4e}, {moment[2]:+.4e})"
-            for kernel_id, center, moment in zip(kernel_index.tolist(), centers.tolist(), moments.tolist())
+            for path_id, center, moment in zip(waypoint_index.tolist(), centers.tolist(), moments.tolist())
         ),
         encoding="utf-8",
     )
-    write_index(output_dir, best_loss, history, centers, moments, kernel_index, device.type, target)
+    write_index(output_dir, best_loss, history, centers, moments, waypoint_index, device.type, target)
     write_function_description(output_dir, target)
-    write_dipole_contribution_report(output_dir, contribution_stats)
+    write_waypoint_contribution_report(output_dir, contribution_stats)
 
     print(f"best_loss={best_loss:.6f}")
     print(f"device={device.type}")
-    print(f"dipoles={config['model']['trajectory_point_count']}")
+    print(f"waypoints={config['model']['trajectory_point_count']}")
     print(f"expression={target.expression_text}")
     print(f"output_dir={output_dir}")
 
