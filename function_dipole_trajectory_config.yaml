@@ -1,10 +1,11 @@
 seed: 7
 device_preference: cuda
+device_ids: [0]
 output_dir: optimized_function_dipole_torch
 
 grid:
   plane_half_size_m: 0.005
-  optimize_size: 72
+  optimize_size: 36
   render_size: 180
 
 target:
@@ -23,7 +24,7 @@ target:
     phase_scale_pi: 1.35
     asymptote_cos_epsilon: 0.18
   projection:
-    batch_size: 4096
+    batch_size: 2048
     newton_steps: 8
     interval_scan_count: 4097
     global_seed_count: 9
@@ -35,15 +36,26 @@ target:
       - 0.004
 
 model:
-  trajectory_point_count: 32
-  init_height_m: 0.0018
-  min_height_m: 0.0010
-  max_height_m: 0.0032
+  trajectory_mode: pyramid
+  trajectory_step_m: 0.001
+  trajectory_z_min_m: 0.0100
+  trajectory_z_max_m: 0.0200
+  trajectory_pyramid_layers:
+    - z_m: 0.0200
+      xy_step_m: 0.0020
+    - z_m: 0.0150
+      xy_step_m: 0.0010
+    - z_m: 0.0100
+      xy_step_m: 0.0005
   init_moment_strength: 2.4e-8
   max_moment_strength: 8.0e-8
-  max_static_friction_torque: 0.08
-  torque_temperature: 0.02
-  activation_rate: 0.90
+  particle_moment_magnitude: 2.0e-11
+  rotational_drag_coefficient: 2.0e-13
+  static_friction_torque: 1.0e-12
+  optimize_dwell_time: true
+  min_dwell_time_s: 0.003
+  max_dwell_time_s: 0.050
+  init_dwell_time_s: 0.008
   brightness_gamma: 0.92
   recency_scale: 0.0
   point_chunk_size: 2048
@@ -52,7 +64,7 @@ optimizer:
   steps: 1500
   learning_rate: 0.01
   max_grad_norm: 1.0
-  print_every: 50
+  print_every: 1
   early_stop_patience: 120
   min_delta: 0.00001
 
@@ -61,5 +73,5 @@ loss_weights:
   smoothness: 0.004
   curvature: 0.002
   moment_l2: 2500000000000.0
-  moment_smoothness: 600000000000.0
   z_l2: 0.0007
+  total_dwell_time: 0.0005
